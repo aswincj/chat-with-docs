@@ -4,33 +4,53 @@ import remarkGfm from "remark-gfm"
 
 const API = import.meta.env.VITE_API_URL || "http://localhost:8000"
 
-function getOrCreateSessionId() {
+function loadState() {
   try {
-    let id = localStorage.getItem("docchat_session")
-    if (!id) { id = crypto.randomUUID(); localStorage.setItem("docchat_session", id) }
-    return id
-  } catch { return crypto.randomUUID() }
+    const s = JSON.parse(localStorage.getItem("docchat_state") || "null")
+    if (s?.sessions?.length) return s
+  } catch {}
+  const id = crypto.randomUUID()
+  return { sessions: [{ id, name: "New chat", files: [], messages: [], createdAt: Date.now() }], activeId: id }
 }
 
 const FILE_ICON = { pdf: "📄", docx: "📝", txt: "📃", md: "📋" }
 const fileIcon = (name) => FILE_ICON[name.split(".").pop()?.toLowerCase()] ?? "📁"
 
+const PencilIcon = () => (
+  <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
+      d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z"/>
+  </svg>
+)
+
 export default function App() {
-  const [sessionId] = useState(getOrCreateSessionId)
-  const [messages, setMessages]   = useState([])
+  const [state, setState] = useState(loadState)
+  const activeSession = state.sessions.find(s => s.id === state.activeId) || state.sessions[0]
+  const files = activeSession?.files || []
+  const sessionId = activeSession?.id
+
+  const [messages, setMessages] = useState(() => activeSession?.messages || [])
+  const [editingId, setEditingId] = useState(null)
+  const [editName, setEditName]   = useState("")
   const [input, setInput]         = useState("")
-  const [files, setFiles]         = useState([])
   const [isAsking, setIsAsking]   = useState(false)
   const [isUploading, setIsUploading] = useState(false)
   const [error, setError]         = useState("")
-  const bottomRef  = useRef(null)
-  const fileRef    = useRef(null)
+  const bottomRef   = useRef(null)
+  const fileRef     = useRef(null)
   const textareaRef = useRef(null)
 
+  // Persist to localStorage whenever state changes
   useEffect(() => {
-    fetch(`${API}/session/${sessionId}/files`)
-      .then(r => r.json()).then(d => setFiles(d.files || [])).catch(() => {})
-  }, [sessionId])
+    try { localStorage.setItem("docchat_state", JSON.stringify(state)) } catch {}
+  }, [state])
+
+  // Load messages when switching sessions
+  useEffect(() => {
+    setMessages(activeSession?.messages || [])
+    setInput("")
+    setError("")
+  }, [state.activeId]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => { bottomRef.current?.scrollIntoView({ behavior: "smooth" }) }, [messages])
 
@@ -41,8 +61,23 @@ export default function App() {
   }, [input])
 
   function newChat() {
-    try { localStorage.removeItem("docchat_session") } catch {}
-    window.location.reload()
+    const id = crypto.randomUUID()
+    setState(prev => ({
+      sessions: [{ id, name: "New chat", files: [], messages: [], createdAt: Date.now() }, ...prev.sessions],
+      activeId: id
+    }))
+  }
+
+  function switchSession(id) {
+    if (id === state.activeId) return
+    setState(prev => ({ ...prev, activeId: id }))
+  }
+
+  function renameSession(id, name) {
+    setState(prev => ({
+      ...prev,
+      sessions: prev.sessions.map(s => s.id === id ? { ...s, name: name || s.name } : s)
+    }))
   }
 
   async function handleUpload(e) {
@@ -55,8 +90,13 @@ export default function App() {
       })
       const d = await r.json()
       if (!r.ok) throw new Error(d.detail || "Upload failed")
-      setFiles(d.files)
-      setMessages(prev => [...prev, { role: "system", content: `${fileIcon(file.name)} **${file.name}** uploaded and indexed — ${d.chunks} chunks.` }])
+      const uploadMsg = { role: "system", content: `${fileIcon(file.name)} **${file.name}** uploaded — ${d.chunks} chunks.` }
+      const updated = [...messages, uploadMsg]
+      setMessages(updated)
+      setState(prev => ({
+        ...prev,
+        sessions: prev.sessions.map(s => s.id === prev.activeId ? { ...s, files: d.files, messages: updated } : s)
+      }))
     } catch (err) { setError(err.message) }
     finally { setIsUploading(false); e.target.value = "" }
   }
@@ -66,17 +106,25 @@ export default function App() {
     const question = input.trim()
     setInput(""); setError("")
 
-    const history = messages
-      .filter(m => m.role !== "system")
-      .map(m => ({ role: m.role, content: m.content }))
-      .slice(-16)
+    // Auto-name session from first question
+    if (messages.filter(m => m.role === "user").length === 0) {
+      const name = question.length > 36 ? question.slice(0, 36) + "…" : question
+      setState(prev => ({
+        ...prev,
+        sessions: prev.sessions.map(s => s.id === prev.activeId ? { ...s, name } : s)
+      }))
+    }
 
-    setMessages(prev => [
-      ...prev,
+    const history = messages.filter(m => m.role !== "system")
+      .map(m => ({ role: m.role, content: m.content })).slice(-16)
+    const withUser = [...messages,
       { role: "user", content: question },
       { role: "assistant", content: "", sources: [], streaming: true }
-    ])
+    ]
+    setMessages(withUser)
     setIsAsking(true)
+
+    let streamed = "", sources = []
 
     try {
       const resp = await fetch(`${API}/chat`, {
@@ -99,30 +147,31 @@ export default function App() {
           try {
             const ev = JSON.parse(line.slice(6))
             if (ev.type === "token") {
-              setMessages(prev => {
-                const u = [...prev]
-                u[u.length - 1] = { ...u[u.length - 1], content: u[u.length - 1].content + ev.text }
-                return u
-              })
+              streamed += ev.text
+              setMessages(prev => { const u=[...prev]; u[u.length-1]={...u[u.length-1], content: streamed}; return u })
             } else if (ev.type === "done") {
-              setMessages(prev => {
-                const u = [...prev]
-                u[u.length - 1] = { ...u[u.length - 1], sources: ev.sources, streaming: false }
-                return u
-              })
+              sources = ev.sources || []
             } else if (ev.type === "error") {
               throw new Error(ev.message)
             }
           } catch {}
         }
       }
+
+      const final = [...withUser.slice(0,-1), { role: "assistant", content: streamed, sources, streaming: false }]
+      setMessages(final)
+      setState(prev => ({
+        ...prev,
+        sessions: prev.sessions.map(s => s.id === prev.activeId ? { ...s, messages: final } : s)
+      }))
     } catch (err) {
       setError(err.message)
-      setMessages(prev => {
-        const u = [...prev]
-        u[u.length - 1] = { ...u[u.length - 1], content: "Sorry, something went wrong. Please try again.", streaming: false, isError: true }
-        return u
-      })
+      const errMsgs = [...withUser.slice(0,-1), { role: "assistant", content: "Sorry, something went wrong. Please try again.", streaming: false, isError: true }]
+      setMessages(errMsgs)
+      setState(prev => ({
+        ...prev,
+        sessions: prev.sessions.map(s => s.id === prev.activeId ? { ...s, messages: errMsgs } : s)
+      }))
     } finally { setIsAsking(false) }
   }
 
@@ -151,11 +200,59 @@ export default function App() {
           </button>
         </div>
 
-        {/* Documents */}
+        {/* Session list + documents */}
         <div className="flex-1 overflow-y-auto px-3">
+          {state.sessions.length > 0 && (
+            <>
+              <p className="text-[10px] text-white/30 uppercase tracking-widest px-2 pb-1.5">Chats</p>
+              <div className="space-y-0.5">
+                {state.sessions.map(sess => (
+                  <div key={sess.id}
+                    onClick={() => { if (editingId !== sess.id) switchSession(sess.id) }}
+                    className={`group flex items-center gap-1 px-2 py-2 rounded-lg cursor-pointer transition-colors
+                      ${sess.id === state.activeId
+                        ? "bg-white/[0.08] text-white"
+                        : "text-white/50 hover:bg-white/[0.04] hover:text-white/70"}`}>
+                    <svg className="w-3.5 h-3.5 flex-shrink-0 opacity-50" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
+                        d="M8 12h.01M12 12h.01M16 12h.01M21 12c0 4.418-4.03 8-9 8a9.863 9.863 0 01-4.255-.949L3 20l1.395-3.72C3.512 15.042 3 13.574 3 12c0-4.418 4.03-8 9-8s9 3.582 9 8z"/>
+                    </svg>
+                    {editingId === sess.id ? (
+                      <input
+                        value={editName}
+                        onChange={e => setEditName(e.target.value)}
+                        onKeyDown={e => {
+                          if (e.key === "Enter" || e.key === "Escape") {
+                            renameSession(sess.id, editName.trim())
+                            setEditingId(null)
+                          }
+                        }}
+                        onBlur={() => { renameSession(sess.id, editName.trim()); setEditingId(null) }}
+                        autoFocus
+                        onClick={e => e.stopPropagation()}
+                        className="flex-1 bg-transparent outline-none border-b border-white/30 text-xs text-white py-0.5 min-w-0"
+                      />
+                    ) : (
+                      <span className="flex-1 text-xs truncate min-w-0">{sess.name}</span>
+                    )}
+                    {editingId !== sess.id && (
+                      <button
+                        onClick={e => { e.stopPropagation(); setEditingId(sess.id); setEditName(sess.name) }}
+                        className="opacity-0 group-hover:opacity-100 text-white/40 hover:text-white/70 transition-all p-0.5 rounded flex-shrink-0"
+                      >
+                        <PencilIcon />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+
+          {/* Documents for active session */}
           {files.length > 0 && (
             <>
-              <p className="text-[10px] text-white/30 uppercase tracking-widest px-2 pt-3 pb-1.5">Documents</p>
+              <p className="text-[10px] text-white/30 uppercase tracking-widest px-2 pt-4 pb-1.5">Documents</p>
               <div className="space-y-0.5">
                 {files.map(f => (
                   <div key={f} className="flex items-center gap-2 px-2 py-1.5 rounded-md hover:bg-white/[0.04] group cursor-default">

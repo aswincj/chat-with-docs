@@ -13,7 +13,10 @@ from llama_index.core import VectorStoreIndex, StorageContext, Settings, Documen
 from llama_index.core.readers import SimpleDirectoryReader
 from llama_index.core.llms import CustomLLM, CompletionResponse, LLMMetadata
 from llama_index.core.embeddings import BaseEmbedding
+from llama_index.core.node_parser import SentenceSplitter
+from llama_index.core.schema import TextNode
 from llama_index.vector_stores.chroma import ChromaVectorStore
+from llama_index.retrievers.bm25 import BM25Retriever
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -95,6 +98,8 @@ Settings.embed_model = VertexEmbedding()
 Settings.chunk_size = 800
 Settings.chunk_overlap = 150
 
+_node_parser = SentenceSplitter(chunk_size=Settings.chunk_size, chunk_overlap=Settings.chunk_overlap)
+
 # --- Per-session state ---
 _chroma = chromadb.PersistentClient(path=CHROMA_PATH)
 _sessions: dict[str, dict] = {}
@@ -102,14 +107,38 @@ _sessions: dict[str, dict] = {}
 def get_session(session_id: str) -> dict:
     if session_id not in _sessions:
         col = _chroma.get_or_create_collection(f"s_{session_id[:16]}")
+        # Rebuild BM25 nodes from persisted ChromaDB (survives server restarts)
+        existing = col.get(include=["documents", "metadatas"])
+        nodes = [
+            TextNode(text=doc, metadata=meta or {})
+            for doc, meta in zip(existing.get("documents") or [], existing.get("metadatas") or [])
+            if doc and doc.strip()
+        ]
         vs  = ChromaVectorStore(chroma_collection=col)
         sc  = StorageContext.from_defaults(vector_store=vs)
         idx = VectorStoreIndex.from_vector_store(vs)
         _sessions[session_id] = {
             "collection": col, "vector_store": vs,
-            "storage_ctx": sc, "index": idx, "files": []
+            "storage_ctx": sc, "index": idx, "files": [], "nodes": nodes
         }
     return _sessions[session_id]
+
+
+def _rrf_fuse(dense: list, session: dict, question: str, top_k: int = 5, K: int = 60) -> list:
+    """Reciprocal Rank Fusion of dense + BM25 results."""
+    # shortcut: rebuilds BM25 index on every call; fine for small doc sets
+    bm25 = BM25Retriever.from_defaults(nodes=session["nodes"], similarity_top_k=top_k * 2)
+    sparse = bm25.retrieve(question)
+    scores: dict = {}
+    for rank, n in enumerate(dense):
+        nid = n.node.node_id
+        scores.setdefault(nid, {"node": n, "s": 0.0})
+        scores[nid]["s"] += 1 / (K + rank + 1)
+    for rank, n in enumerate(sparse):
+        nid = n.node.node_id
+        scores.setdefault(nid, {"node": n, "s": 0.0})
+        scores[nid]["s"] += 1 / (K + rank + 1)
+    return [v["node"] for v in sorted(scores.values(), key=lambda x: x["s"], reverse=True)[:top_k]]
 
 
 # --- Guardrail + prompt ---
@@ -217,16 +246,18 @@ async def upload(file: UploadFile, x_session_id: str = Header(...)):
     if not docs:
         raise HTTPException(422, "Could not extract text from file")
 
-    VectorStoreIndex.from_documents(docs, storage_context=session["storage_ctx"])
+    nodes = _node_parser.get_nodes_from_documents(docs)
+    session["nodes"].extend(nodes)
+    VectorStoreIndex(nodes, storage_context=session["storage_ctx"])
     session["index"] = VectorStoreIndex.from_vector_store(session["vector_store"])
     if file.filename not in session["files"]:
         session["files"].append(file.filename)
 
     _metrics["uploads"] += 1
     duration = time.time() - t0
-    logger.info(f"UPLOAD session={x_session_id[:8]} file={file.filename!r} chunks={len(docs)} duration={duration:.2f}s")
+    logger.info(f"UPLOAD session={x_session_id[:8]} file={file.filename!r} chunks={len(nodes)} duration={duration:.2f}s")
 
-    return {"filename": file.filename, "chunks": len(docs), "files": session["files"]}
+    return {"filename": file.filename, "chunks": len(nodes), "files": session["files"]}
 
 
 class ChatRequest(BaseModel):
@@ -241,14 +272,16 @@ async def chat(q: ChatRequest, x_session_id: str = Header(...)):
         raise HTTPException(400, "No documents uploaded yet")
 
     t0 = time.time()
-    retriever = session["index"].as_retriever(similarity_top_k=5)
     loop = asyncio.get_event_loop()
-    nodes = await loop.run_in_executor(None, retriever.retrieve, q.question)
 
-    max_score = max((n.score or 0) for n in nodes) if nodes else 0
+    # Dense retrieval — score used for guardrail (cosine range 0-1)
+    dense_retriever = session["index"].as_retriever(similarity_top_k=10)
+    dense_nodes = await loop.run_in_executor(None, dense_retriever.retrieve, q.question)
+
+    max_score = max((n.score or 0) for n in dense_nodes) if dense_nodes else 0
     logger.info(
         f"RETRIEVE session={x_session_id[:8]} q={q.question[:60]!r} "
-        f"nodes={len(nodes)} max_score={max_score:.3f} threshold={RELEVANCE_THRESHOLD}"
+        f"dense={len(dense_nodes)} max_score={max_score:.3f} threshold={RELEVANCE_THRESHOLD}"
     )
 
     # Guardrail: refuse off-topic questions before hitting the LLM
@@ -261,12 +294,16 @@ async def chat(q: ChatRequest, x_session_id: str = Header(...)):
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
+    # Hybrid: RRF-merge dense + BM25; falls back to dense-only if no nodes loaded
+    nodes = _rrf_fuse(dense_nodes, session, q.question) if session["nodes"] else dense_nodes[:5]
+
     context = "\n\n---\n\n".join(n.get_content() for n in nodes)
     sources  = list({n.metadata.get("file_name", "") for n in nodes if n.metadata.get("file_name")})
     prompt   = _build_prompt(context, q.question, q.history)
 
     _metrics["chats"] += 1
-    logger.info(f"CHAT session={x_session_id[:8]} retrieval_ms={int((time.time()-t0)*1000)}")
+    hybrid = "yes" if session["nodes"] else "no"
+    logger.info(f"CHAT session={x_session_id[:8]} hybrid={hybrid} retrieval_ms={int((time.time()-t0)*1000)}")
 
     return StreamingResponse(
         _stream_llm(prompt, sources),
