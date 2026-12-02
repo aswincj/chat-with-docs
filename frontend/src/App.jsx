@@ -23,6 +23,13 @@ const PencilIcon = () => (
   </svg>
 )
 
+const TrashIcon = () => (
+  <svg className="w-3 h-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2}
+      d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16"/>
+  </svg>
+)
+
 export default function App() {
   const [state, setState] = useState(loadState)
   const activeSession = state.sessions.find(s => s.id === state.activeId) || state.sessions[0]
@@ -80,25 +87,39 @@ export default function App() {
     }))
   }
 
+  function deleteSession(id) {
+    setState(prev => {
+      const remaining = prev.sessions.filter(s => s.id !== id)
+      if (!remaining.length) {
+        const newId = crypto.randomUUID()
+        return { sessions: [{ id: newId, name: "New chat", files: [], messages: [], createdAt: Date.now() }], activeId: newId }
+      }
+      return { sessions: remaining, activeId: prev.activeId === id ? remaining[0].id : prev.activeId }
+    })
+  }
+
   async function handleUpload(e) {
-    const file = e.target.files[0]; if (!file) return
+    const fileList = [...e.target.files]; if (!fileList.length) return
     setIsUploading(true); setError("")
-    try {
-      const form = new FormData(); form.append("file", file)
-      const r = await fetch(`${API}/upload`, {
-        method: "POST", headers: { "x-session-id": sessionId }, body: form
-      })
-      const d = await r.json()
-      if (!r.ok) throw new Error(d.detail || "Upload failed")
-      const uploadMsg = { role: "system", content: `${fileIcon(file.name)} **${file.name}** uploaded — ${d.chunks} chunks.` }
-      const updated = [...messages, uploadMsg]
-      setMessages(updated)
-      setState(prev => ({
-        ...prev,
-        sessions: prev.sessions.map(s => s.id === prev.activeId ? { ...s, files: d.files, messages: updated } : s)
-      }))
-    } catch (err) { setError(err.message) }
-    finally { setIsUploading(false); e.target.value = "" }
+    let currentMessages = messages
+    for (const file of fileList) {
+      try {
+        const form = new FormData(); form.append("file", file)
+        const r = await fetch(`${API}/upload`, {
+          method: "POST", headers: { "x-session-id": sessionId }, body: form
+        })
+        const d = await r.json()
+        if (!r.ok) throw new Error(d.detail || `Failed: ${file.name}`)
+        const uploadMsg = { role: "system", content: `${fileIcon(file.name)} **${file.name}** uploaded — ${d.chunks} chunks.` }
+        currentMessages = [...currentMessages, uploadMsg]
+        setMessages(currentMessages)
+        setState(prev => ({
+          ...prev,
+          sessions: prev.sessions.map(s => s.id === prev.activeId ? { ...s, files: d.files, messages: currentMessages } : s)
+        }))
+      } catch (err) { setError(err.message) }
+    }
+    setIsUploading(false); e.target.value = ""
   }
 
   async function handleSend() {
@@ -124,7 +145,7 @@ export default function App() {
     setMessages(withUser)
     setIsAsking(true)
 
-    let streamed = "", sources = []
+    let streamed = "", sources = [], confidence = null
 
     try {
       const resp = await fetch(`${API}/chat`, {
@@ -151,6 +172,7 @@ export default function App() {
               setMessages(prev => { const u=[...prev]; u[u.length-1]={...u[u.length-1], content: streamed}; return u })
             } else if (ev.type === "done") {
               sources = ev.sources || []
+              confidence = ev.confidence ?? null
             } else if (ev.type === "error") {
               throw new Error(ev.message)
             }
@@ -158,7 +180,7 @@ export default function App() {
         }
       }
 
-      const final = [...withUser.slice(0,-1), { role: "assistant", content: streamed, sources, streaming: false }]
+      const final = [...withUser.slice(0,-1), { role: "assistant", content: streamed, sources, confidence, streaming: false }]
       setMessages(final)
       setState(prev => ({
         ...prev,
@@ -166,7 +188,7 @@ export default function App() {
       }))
     } catch (err) {
       setError(err.message)
-      const errMsgs = [...withUser.slice(0,-1), { role: "assistant", content: "Sorry, something went wrong. Please try again.", streaming: false, isError: true }]
+      const errMsgs = [...withUser.slice(0,-1), { role: "assistant", content: "Sorry, something went wrong. Please try again.", streaming: false, isError: true, confidence: null }]
       setMessages(errMsgs)
       setState(prev => ({
         ...prev,
@@ -236,12 +258,22 @@ export default function App() {
                       <span className="flex-1 text-xs truncate min-w-0">{sess.name}</span>
                     )}
                     {editingId !== sess.id && (
-                      <button
-                        onClick={e => { e.stopPropagation(); setEditingId(sess.id); setEditName(sess.name) }}
-                        className="opacity-0 group-hover:opacity-100 text-white/40 hover:text-white/70 transition-all p-0.5 rounded flex-shrink-0"
-                      >
-                        <PencilIcon />
-                      </button>
+                      <div className="opacity-0 group-hover:opacity-100 flex items-center gap-0.5 flex-shrink-0 transition-all">
+                        <button
+                          onClick={e => { e.stopPropagation(); setEditingId(sess.id); setEditName(sess.name) }}
+                          className="text-white/40 hover:text-white/70 p-0.5 rounded"
+                          title="Rename"
+                        >
+                          <PencilIcon />
+                        </button>
+                        <button
+                          onClick={e => { e.stopPropagation(); deleteSession(sess.id) }}
+                          className="text-white/40 hover:text-red-400 p-0.5 rounded"
+                          title="Delete chat"
+                        >
+                          <TrashIcon />
+                        </button>
+                      </div>
                     )}
                   </div>
                 ))}
@@ -276,7 +308,7 @@ export default function App() {
             <span className="text-white/70">{isUploading ? "Uploading…" : "Upload document"}</span>
           </button>
           <p className="text-center text-[10px] text-white/20 mt-1.5">PDF · DOCX · TXT · MD</p>
-          <input ref={fileRef} type="file" accept=".pdf,.docx,.txt,.md" className="hidden" onChange={handleUpload}/>
+          <input ref={fileRef} type="file" accept=".pdf,.docx,.txt,.md" multiple className="hidden" onChange={handleUpload}/>
         </div>
       </aside>
 
@@ -349,9 +381,20 @@ export default function App() {
                           </ReactMarkdown>
                         </div>
                       )}
-                      {msg.sources?.length > 0 && (
-                        <div className="flex flex-wrap gap-2 mt-3">
-                          {msg.sources.map(s => (
+                      {(msg.confidence != null || msg.sources?.length > 0) && (
+                        <div className="flex flex-wrap items-center gap-2 mt-3">
+                          {msg.confidence != null && (
+                            <span className={`text-[10px] px-2 py-0.5 rounded-full border font-medium ${
+                              msg.confidence >= 0.6
+                                ? "text-emerald-400 border-emerald-500/30 bg-emerald-500/10"
+                                : msg.confidence >= 0.4
+                                ? "text-yellow-400 border-yellow-500/30 bg-yellow-500/10"
+                                : "text-orange-400 border-orange-500/30 bg-orange-500/10"
+                            }`}>
+                              ● {msg.confidence >= 0.6 ? "High" : msg.confidence >= 0.4 ? "Medium" : "Low"} confidence
+                            </span>
+                          )}
+                          {msg.sources?.map(s => (
                             <span key={s} className="flex items-center gap-1 text-[11px] text-white/35 hover:text-white/50 transition-colors">
                               <span>📎</span>{s}
                             </span>

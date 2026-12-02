@@ -32,7 +32,7 @@ LLM_STREAM_URL = f"https://aiplatform.googleapis.com/v1/projects/{PROJECT}/locat
 EMBED_URL      = f"https://us-central1-aiplatform.googleapis.com/v1/projects/{PROJECT}/locations/us-central1/publishers/google/models/{EMBED_MODEL}:predict"
 
 ALLOWED_EXTS = {".pdf", ".docx", ".txt", ".md"}
-RELEVANCE_THRESHOLD = float(os.environ.get("RELEVANCE_THRESHOLD", "0.3"))
+RELEVANCE_THRESHOLD = float(os.environ.get("RELEVANCE_THRESHOLD", "0.2"))
 
 # Simple in-memory metrics
 _metrics = {"uploads": 0, "chats": 0, "guardrail_blocks": 0, "errors": 0}
@@ -62,17 +62,38 @@ class VertexEmbedding(BaseEmbedding):
     def _get_text_embeddings(self, texts: list[str]) -> list[list[float]]:
         return self._embed(texts, "RETRIEVAL_DOCUMENT")
 
+    # Override both sync and async batch — LlamaIndex's ingestion pipeline uses async path
+    def get_text_embedding_batch(self, texts: list[str], show_progress: bool = False, **kwargs) -> list[list[float]]:
+        return self._embed(texts, "RETRIEVAL_DOCUMENT")
+
+    async def aget_text_embedding_batch(self, texts: list[str], show_progress: bool = False, **kwargs) -> list[list[float]]:
+        return self._embed(texts, "RETRIEVAL_DOCUMENT")
+
     def _embed(self, texts: list[str], task_type: str) -> list[list[float]]:
-        instances = [{"content": t, "task_type": task_type} for t in texts]
-        r = httpx.post(EMBED_URL, json={"instances": instances},
-                       headers={"Authorization": f"Bearer {_token()}"}, timeout=30)
-        r.raise_for_status()
-        return [p["embeddings"]["values"] for p in r.json()["predictions"]]
+        # Vertex AI limit: 250 instances per request — chunk into batches of 100
+        # Strip control chars (pypdf injects binary junk) and cap at 3000 chars
+        # 3000 chars ≈ 1500 Vertex tokens; keeps 8 chunks well under 20k limit
+        import re
+        def _clean(t: str) -> str:
+            return re.sub(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]", "", t.strip())[:3000] or "."
+        clean = [_clean(t) for t in texts]
+        results = []
+        # text-embedding-004 limit: 20k Vertex tokens/request
+        # 800 LlamaIndex tokens ≈ 2100 Vertex tokens → max 8 chunks per batch
+        for i in range(0, len(clean), 8):
+            instances = [{"content": t, "task_type": task_type} for t in clean[i:i+100]]
+            r = httpx.post(EMBED_URL, json={"instances": instances},
+                           headers={"Authorization": f"Bearer {_token()}"}, timeout=60)
+            if not r.is_success:
+                logger.error(f"Vertex embed {r.status_code}: {r.text[:300]}")
+            r.raise_for_status()
+            results.extend(p["embeddings"]["values"] for p in r.json()["predictions"])
+        return results
 
 
 class GeminiLLM(CustomLLM):
     context_window: int = 128000
-    num_output: int = 1024
+    num_output: int = 8192
     model_name: str = LLM_MODEL
 
     @property
@@ -97,6 +118,7 @@ Settings.llm = GeminiLLM()
 Settings.embed_model = VertexEmbedding()
 Settings.chunk_size = 800
 Settings.chunk_overlap = 150
+Settings.embed_batch_size = 100  # send 100 chunks per Vertex AI call
 
 _node_parser = SentenceSplitter(chunk_size=Settings.chunk_size, chunk_overlap=Settings.chunk_overlap)
 
@@ -153,14 +175,13 @@ def _build_prompt(context: str, question: str, history: list[dict]) -> str:
         for m in history[-8:]
     )
     return (
-        "You are a strict document Q&A assistant. Your ONLY job is to answer questions "
-        "about the documents the user has uploaded.\n\n"
-        "STRICT RULES:\n"
-        "1. Answer ONLY from the context provided below. No exceptions.\n"
-        "2. Do NOT use any knowledge, facts, or reasoning outside the provided context.\n"
-        "3. If the answer is not in the context, respond with exactly: "
-        "\"I don't have enough information in the provided documents to answer that.\"\n"
-        "4. Do NOT make up, infer, or extrapolate anything not explicitly stated in the context.\n\n"
+        "You are a document Q&A assistant. Answer questions based on the provided document context.\n\n"
+        "RULES:\n"
+        "1. Base all answers on the context provided below.\n"
+        "2. Light reasoning and inference from the context is allowed — e.g. summarising, comparing, or drawing conclusions that are clearly supported by the text.\n"
+        "3. Do NOT introduce facts, opinions, or knowledge from outside the provided context.\n"
+        "4. If the context does not contain enough information, respond with: "
+        "\"I don't have enough information in the provided documents to answer that.\"\n\n"
         f"Document context:\n{context}\n\n"
         + (f"Conversation so far:\n{hist}\n" if hist else "")
         + f"User: {question}\nAssistant:"
@@ -168,9 +189,9 @@ def _build_prompt(context: str, question: str, history: list[dict]) -> str:
 
 
 # --- Streaming ---
-async def _stream_llm(prompt: str, sources: list[str]):
+async def _stream_llm(prompt: str, sources: list[str], confidence: float):
     body = {"contents": [{"role": "user", "parts": [{"text": prompt}]}],
-            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 1024}}
+            "generationConfig": {"temperature": 0.2, "maxOutputTokens": 8192}}
     token = _token()
     try:
         async with httpx.AsyncClient(timeout=90) as client:
@@ -191,7 +212,7 @@ async def _stream_llm(prompt: str, sources: list[str]):
         _metrics["errors"] += 1
         logger.error(f"LLM stream error: {e}")
         yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
-    yield f"data: {json.dumps({'type': 'done', 'sources': sources})}\n\n"
+    yield f"data: {json.dumps({'type': 'done', 'sources': sources, 'confidence': round(confidence, 2)})}\n\n"
 
 
 async def _refuse_stream(message: str):
@@ -232,9 +253,10 @@ async def upload(file: UploadFile, x_session_id: str = Header(...)):
     raw = await file.read()
 
     if ext == ".pdf":
-        with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / file.filename).write_bytes(raw)
-            docs = SimpleDirectoryReader(tmp).load_data()
+        import fitz  # pymupdf — cleaner extraction than pypdf/SimpleDirectoryReader
+        pdf = fitz.open(stream=raw, filetype="pdf")
+        text = "\n".join(page.get_text() for page in pdf)
+        docs = [Document(text=text, metadata={"file_name": file.filename})] if text.strip() else []
     elif ext == ".docx":
         import io
         text = docx2txt.process(io.BytesIO(raw))
@@ -275,7 +297,8 @@ async def chat(q: ChatRequest, x_session_id: str = Header(...)):
     loop = asyncio.get_event_loop()
 
     # Dense retrieval — score used for guardrail (cosine range 0-1)
-    dense_retriever = session["index"].as_retriever(similarity_top_k=10)
+    total = session["collection"].count()
+    dense_retriever = session["index"].as_retriever(similarity_top_k=max(10, total))
     dense_nodes = await loop.run_in_executor(None, dense_retriever.retrieve, q.question)
 
     max_score = max((n.score or 0) for n in dense_nodes) if dense_nodes else 0
@@ -294,8 +317,12 @@ async def chat(q: ChatRequest, x_session_id: str = Header(...)):
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
         )
 
-    # Hybrid: RRF-merge dense + BM25; falls back to dense-only if no nodes loaded
-    nodes = _rrf_fuse(dense_nodes, session, q.question) if session["nodes"] else dense_nodes[:5]
+    # Use all chunks when collection is small; otherwise hybrid top-8
+    total = session["collection"].count()
+    if total <= 20:
+        nodes = _rrf_fuse(dense_nodes, session, q.question, top_k=total) if session["nodes"] else dense_nodes
+    else:
+        nodes = _rrf_fuse(dense_nodes, session, q.question, top_k=8) if session["nodes"] else dense_nodes[:8]
 
     context = "\n\n---\n\n".join(n.get_content() for n in nodes)
     sources  = list({n.metadata.get("file_name", "") for n in nodes if n.metadata.get("file_name")})
@@ -306,7 +333,7 @@ async def chat(q: ChatRequest, x_session_id: str = Header(...)):
     logger.info(f"CHAT session={x_session_id[:8]} hybrid={hybrid} retrieval_ms={int((time.time()-t0)*1000)}")
 
     return StreamingResponse(
-        _stream_llm(prompt, sources),
+        _stream_llm(prompt, sources, max_score),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
